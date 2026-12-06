@@ -68,6 +68,14 @@ class StepTimer:
         return False
 
 
+def _close_run(ctx, exc_type, exc, tb):
+    # A stop keeps metrics already written and closes the run as finished.
+    if exc_type is KeyboardInterrupt:
+        ctx.__exit__(None, None, None)
+        return False
+    return ctx.__exit__(exc_type, exc, tb)
+
+
 # ---- per-fold nested run ----
 
 class FoldRun:
@@ -80,8 +88,8 @@ class FoldRun:
         self._ctx.__enter__()
         return self
 
-    def __exit__(self, *exc):
-        return self._ctx.__exit__(*exc)
+    def __exit__(self, exc_type, exc, tb):
+        return _close_run(self._ctx, exc_type, exc, tb)
 
     #this is just a flat dict, used for eval on holdout ONLY.
     #dynamic steps are graphed in log_step.
@@ -162,10 +170,12 @@ class ExperimentTracker:
         self.log(f"MLflow {self.experiment_name} run={self.run_id} → {self.out_dir / 'mlruns'}")
         return self
 
-    def __exit__(self, *exc):
-        if self._parent is not None:
-            return self._parent.__exit__(*exc)
-        return False
+    def __exit__(self, exc_type, exc, tb):
+        if self._parent is None:
+            return False
+        if exc_type is KeyboardInterrupt:
+            self.log("KeyboardInterrupt: MLflow run closed with metrics logged so far")
+        return _close_run(self._parent, exc_type, exc, tb)
 
     @contextmanager
     def fold(self, fold: int) -> Iterator[FoldRun]:

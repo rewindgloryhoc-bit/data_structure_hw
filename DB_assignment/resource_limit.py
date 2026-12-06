@@ -1,27 +1,11 @@
-"""Peak-VRAM calibration for NT ClinVar (ref+alt) — same idea as resource_accounting.
-
-Two-point probe at (S1, S2) → fit
-  act ≈ c_linear * B * S + c_quad * B * S^2
-then suggest batch size at target seq_max from free headroom.
-"""
+# Peak-VRAM calibration for a caller-built NTConcatProbe.
+# Two-point probe at (S1, S2) fits act ≈ c_linear * B * S + c_quad * B * S^2,
+# then suggests a batch size at seq_max from free headroom.
 from __future__ import annotations
-import argparse
 import torch
 import torch.nn.functional as F
 
-import sys
-from pathlib import Path
-
-_HERE = Path(__file__).resolve().parent
-_REPO = _HERE.parent
-if str(_REPO) not in sys.path:
-    sys.path.insert(0, str(_REPO))
-
-from path_helper import MODEL_HANDLE, ensure_import_path
-
-ensure_import_path(_HERE)
-
-from resource_accounting import (  # noqa: E402
+from resource_accounting import (
     _is_oom,
     _release_cuda_module,
     allocated_mb,
@@ -29,9 +13,6 @@ from resource_accounting import (  # noqa: E402
     peak_allocated_mb,
     solve_linear_quad,
 )
-
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-MODEL_NAME = MODEL_HANDLE["nucleotide-transformer"][0]
 
 
 def make_fake_pair_batch(
@@ -49,130 +30,25 @@ def make_fake_pair_batch(
     return ref_ids, ref_att, alt_ids, alt_att, labels
 
 
-def _build_probe(
-    model_name: str,
-    device: str,
-    *,
-    LORA: bool,
-    lora_r: int,
-    lora_alpha: int,
-    lora_dropout: float,
-    log=print,
-):
-    from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForMaskedLM, AutoTokenizer
-
-    log(f"loading {model_name}")
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-    backbone = AutoModelForMaskedLM.from_pretrained(model_name, trust_remote_code=True)
-    hidden = int(backbone.config.hidden_size)
-    vocab = int(backbone.config.vocab_size)
-    max_length = int(tokenizer.model_max_length)
-
-    for p in backbone.parameters():
-        p.requires_grad = False
-    if LORA:
-        cfg = LoraConfig(
-            r=int(lora_r),
-            lora_alpha=int(lora_alpha),
-            lora_dropout=float(lora_dropout),
-            target_modules=["query", "value"],
-            bias="none",
-        )
-        backbone = get_peft_model(backbone, cfg)
-        for n, p in backbone.named_parameters():
-            p.requires_grad = "lora_" in n
-
-    device_t = torch.device(device)
-    backbone = backbone.to(device_t)
-    head = torch.nn.Linear(2 * hidden, 2).to(device_t)
-    torch.nn.init.zeros_(head.weight)
-    torch.nn.init.zeros_(head.bias)
-    return tokenizer, backbone, head, vocab, max_length, hidden, device_t
-
-
-def _mean_pool(h, att):
-    m = att.unsqueeze(-1).to(dtype=h.dtype)
-    return (h * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
-
-
-def _forward_train_step(
-    backbone,
-    head,
-    ref_ids,
-    ref_att,
-    alt_ids,
-    alt_att,
-    labels,
-    *,
-    LORA: bool,
-    JE_reg: bool,
-    je_weight: float,
-    optimizer,
-):
-    ctx = torch.enable_grad() if LORA else torch.no_grad()
-
-    def _encode(ids, att):
-        with ctx:
-            out = backbone(
-                input_ids=ids,
-                attention_mask=att,
-                output_hidden_states=True,
-            )
-            h = out.hidden_states[-1]
-            if not LORA:
-                h = h.detach()
-        return _mean_pool(h, att)
-
-    ref_emb = _encode(ref_ids, ref_att)
-    alt_emb = _encode(alt_ids, alt_att)
-    logits = head(torch.cat([ref_emb, alt_emb], dim=-1))
-    ce = F.cross_entropy(logits, labels)
-    loss = ce
-    if JE_reg:
-        loss = ce + float(je_weight) * F.mse_loss(ref_emb.float(), alt_emb.float())
-    loss.backward()
-    if optimizer is not None:
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
-    return float(loss.detach())
-
-
 def calibrate_peak_vram(
-    model_name: str = MODEL_NAME,
-    device: str = DEVICE,
+    wrapper,
+    *,
     batch_size: int = 4,
-    seq_max: int | None = None,
+    seq_max: int,
     seq_len_1: int | None = None,
     seq_len_2: int | None = None,
-    LORA: bool = False,
-    lora_r: int = 8,
-    lora_alpha: int = 16,
-    lora_dropout: float = 0.05,
-    JE_reg: bool = False,
-    je_weight: float = 1.0,
+    je_loss=None,
     safety: float = 0.6,
     log=print,
 ) -> dict:
-    """Two-point act-train fit → c_linear, c_quad → suggested_batch_size at seq_max."""
+    # je_loss(ref_emb, alt_emb) -> scalar, already scaled. None is cross-entropy only.
     if not torch.cuda.is_available():
         raise RuntimeError("calibrate_peak_vram requires CUDA")
 
-    backbone = head = optimizer = params = None
-    device_t = torch.device(device)
+    device_t = torch.device(wrapper.device)
+    vocab = int(wrapper.backbone.config.vocab_size)
+    optimizer = params = None
     try:
-        _, backbone, head, vocab, max_length, hidden, device_t = _build_probe(
-            model_name,
-            device,
-            LORA=LORA,
-            lora_r=lora_r,
-            lora_alpha=lora_alpha,
-            lora_dropout=lora_dropout,
-            log=log,
-        )
-        # Default token lengths: ~2048bp → ~344 NT tokens.
-        if seq_max is None:
-            seq_max = min(344, max_length)
         seq_max = int(seq_max)
         if seq_len_2 is None:
             seq_len_2 = max(2, int(0.95 * seq_max))
@@ -183,12 +59,15 @@ def calibrate_peak_vram(
             seq_len_1 = max(1, seq_len_2 - 1)
         log(f"probe seq lens: S1={seq_len_1} S2={seq_len_2} seq_max={seq_max}")
 
-        params = [
-            p for p in list(backbone.parameters()) + list(head.parameters()) if p.requires_grad
-        ]
+        wrapper.head.train()
+        if wrapper.use_lora:
+            wrapper.backbone.train()
+        else:
+            wrapper.backbone.eval()
+
+        params = wrapper.trainable_parameters()
         optimizer = torch.optim.AdamW(params, lr=1e-3) if params else None
 
-        # Baseline = weights + grad buffers (fake grads; no data).
         total_mem = torch.cuda.get_device_properties(device_t).total_memory / (1024**2)
         for p in params:
             p.grad = torch.zeros_like(p)
@@ -219,19 +98,16 @@ def calibrate_peak_vram(
                 if optimizer is not None:
                     optimizer.zero_grad(set_to_none=False)
                 clear_cuda(device_t)
-                _forward_train_step(
-                    backbone,
-                    head,
-                    ref_ids,
-                    ref_att,
-                    alt_ids,
-                    alt_att,
-                    labels,
-                    LORA=LORA,
-                    JE_reg=JE_reg,
-                    je_weight=je_weight,
-                    optimizer=optimizer,
-                )
+                logits, ref_emb, alt_emb = wrapper(ref_ids, ref_att, alt_ids, alt_att)
+                loss = F.cross_entropy(logits, labels)
+                if je_loss is not None:
+                    loss = loss + je_loss(ref_emb, alt_emb)
+                loss.backward()
+                if params:
+                    torch.nn.utils.clip_grad_norm_(params, max_norm=1.0)
+                if optimizer is not None:
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
                 train_peak = peak_allocated_mb(device_t)
                 act = max(0.0, train_peak - residency)
                 log(f"S={seq_len}: train_peak={train_peak:.1f} MB  act_train={act:.1f} MB")
@@ -283,39 +159,14 @@ def calibrate_peak_vram(
             "suggested_attn_budget_BS2": suggested_bs2,
             "suggested_batch_size": suggested_batch,
             "batch_size": batch_size,
-            "hidden": hidden,
+            "hidden": int(wrapper.hidden_size),
             "device": str(device_t),
-            "LORA": LORA,
-            "JE_reg": JE_reg,
+            "LORA": bool(wrapper.use_lora),
+            "JE_reg": je_loss is not None,
         }
     except Exception as e:
         if _is_oom(e):
             log(f"OOM in calibrate_peak_vram: {e}")
         raise
     finally:
-        _release_cuda_module(optimizer, params, backbone, head, device=device_t, log=log)
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(
-        description="NT ClinVar two-point VRAM fit → suggested batch size"
-    )
-    ap.add_argument("--model-name", default=MODEL_NAME)
-    ap.add_argument("--device", default=DEVICE)
-    ap.add_argument("--batch-size", type=int, default=4, help="probe batch size B")
-    ap.add_argument("--seq-max", type=int, default=None)
-    ap.add_argument("--safety", type=float, default=0.6)
-    ap.add_argument("--lora", action="store_true")
-    ap.add_argument("--je-reg", action="store_true")
-    args = ap.parse_args()
-    print(
-        calibrate_peak_vram(
-            model_name=args.model_name,
-            device=args.device,
-            batch_size=args.batch_size,
-            seq_max=args.seq_max,
-            safety=args.safety,
-            LORA=args.lora,
-            JE_reg=args.je_reg,
-        )
-    )
+        _release_cuda_module(optimizer, params, wrapper, device=device_t, log=log)
