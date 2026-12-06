@@ -9,9 +9,17 @@ import argparse
 import torch
 import torch.nn.functional as F
 
-from path import DEVICE, MODEL_NAME, ensure_import_path
+import sys
+from pathlib import Path
 
-ensure_import_path()
+_HERE = Path(__file__).resolve().parent
+_REPO = _HERE.parent
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+
+from path_helper import MODEL_HANDLE, ensure_import_path
+
+ensure_import_path(_HERE)
 
 from resource_accounting import (  # noqa: E402
     _is_oom,
@@ -21,6 +29,9 @@ from resource_accounting import (  # noqa: E402
     peak_allocated_mb,
     solve_linear_quad,
 )
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+MODEL_NAME = MODEL_HANDLE["nucleotide-transformer"][0]
 
 
 def make_fake_pair_batch(
