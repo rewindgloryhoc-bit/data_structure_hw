@@ -100,6 +100,7 @@ class FoldRun:
         lr: float | None = None,
         step_time_s: float | None = None,
         peak_vram_mb: float | None = None,
+        extra_metrics: Mapping[str, float] | None = None,
     ) -> None:
         m = {f"loss/{k}": float(v) for k, v in loss_components.items() if v is not None}
         if per_class_ce:
@@ -116,6 +117,8 @@ class FoldRun:
             m["resource/step_time_s"] = float(step_time_s)
         if peak_vram_mb is not None:
             m["resource/peak_vram_mb"] = float(peak_vram_mb)
+        if extra_metrics:
+            m.update({k: float(v) for k, v in extra_metrics.items()})
         mlflow.log_metrics(m, step=int(step))
 
 
