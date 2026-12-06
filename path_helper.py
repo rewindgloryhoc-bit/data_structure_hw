@@ -4,9 +4,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent
-LOCAL = not (Path("/content").exists() or Path("/kaggle").exists())
-KAGGLE = Path("/kaggle").exists()
 COLAB = Path("/content").exists()
+KAGGLE = Path("/kaggle").exists() and not COLAB
+LOCAL = not (COLAB or KAGGLE)
 
 MODEL_HANDLE: dict[str, tuple[str, str]] = {
     "qwen": ("qwen-lm/qwen-3/transformers/4b-base", "kaggle"),
