@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,7 +7,12 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parent
 COLAB = Path("/content").exists()
 KAGGLE = Path("/kaggle").exists() and not COLAB
-LOCAL = not (COLAB or KAGGLE)
+# RunPod mounts a persistent volume at /workspace and sets RUNPOD_POD_ID.
+RUNPOD = not (COLAB or KAGGLE) and (
+    bool(os.environ.get("RUNPOD_POD_ID")) or Path("/workspace").is_dir()
+)
+WORKSPACE = Path("/workspace")
+LOCAL = not (COLAB or KAGGLE or RUNPOD)
 
 MODEL_HANDLE: dict[str, tuple[str, str]] = {
     "qwen": ("qwen-lm/qwen-3/transformers/4b-base", "kaggle"),
@@ -58,6 +64,8 @@ def _models_cache_root() -> Path:
     """Writable model snapshot root (Kaggle input is read-only)."""
     if KAGGLE:
         return Path("/kaggle/working/models")
+    if RUNPOD:
+        return WORKSPACE / "models"
     return ROOT / "models"
 
 
@@ -121,8 +129,9 @@ def resolve_paths(name: str, model: str, format: str = "csv") -> SimpleNamespace
         out_dir = project_root / "outputs"
         for d in (encode_dir, ckpt_dir, out_dir):
             d.mkdir(parents=True, exist_ok=True)
-    else: # Local or Colab
-        project_root = ROOT / name
+    else:  # Local, Colab, or RunPod
+        base = WORKSPACE if RUNPOD else ROOT
+        project_root = base / name
         data_dir = project_root / "data"
         encode_dir = project_root / "encoded"
         ckpt_dir = project_root / "checkpoints"
@@ -139,7 +148,7 @@ def resolve_paths(name: str, model: str, format: str = "csv") -> SimpleNamespace
         submission_path = out_dir / "submission.csv"
         sample_submission_path = data_dir / "sample_submission.csv"
 
-    print(f"KAGGLE={KAGGLE} | COLAB={COLAB} | LOCAL={LOCAL}")
+    print(f"KAGGLE={KAGGLE} | COLAB={COLAB} | RUNPOD={RUNPOD} | LOCAL={LOCAL}")
     print(f"project_root={project_root}")
     print(f"data_dir={data_dir}")
     print(f"model_path={model_path} (source={model_source})")
