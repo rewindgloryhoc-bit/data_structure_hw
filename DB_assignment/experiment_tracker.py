@@ -96,6 +96,9 @@ class FoldRun:
     def record_eval(self, metrics: Mapping[str, Any]) -> None:
         mlflow.log_dict(dict(metrics), "holdout_metrics.json")
 
+    def log_figure(self, fig, artifact_file: str) -> None:
+        mlflow.log_figure(fig, artifact_file)
+
     def log_step(
         self,
         step: int,

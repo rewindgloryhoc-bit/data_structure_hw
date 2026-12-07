@@ -67,6 +67,8 @@ def calibrate_peak_vram(
 
         params = wrapper.trainable_parameters()
         optimizer = torch.optim.AdamW(params, lr=1e-3) if params else None
+        use_amp = bool(getattr(wrapper, "fp16", False))
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
         total_mem = torch.cuda.get_device_properties(device_t).total_memory / (1024**2)
         for p in params:
@@ -98,15 +100,19 @@ def calibrate_peak_vram(
                 if optimizer is not None:
                     optimizer.zero_grad(set_to_none=False)
                 clear_cuda(device_t)
-                logits, ref_emb, alt_emb = wrapper(ref_ids, ref_att, alt_ids, alt_att)
-                loss = F.cross_entropy(logits, labels)
-                if je_loss is not None:
-                    loss = loss + je_loss(ref_emb, alt_emb)
-                loss.backward()
+                with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp):
+                    logits, ref_emb, alt_emb = wrapper(ref_ids, ref_att, alt_ids, alt_att)
+                    loss = F.cross_entropy(logits.float(), labels)
+                    if je_loss is not None:
+                        loss = loss + je_loss(ref_emb, alt_emb)
+                scaler.scale(loss).backward()
+                if optimizer is not None:
+                    scaler.unscale_(optimizer)
                 if params:
                     torch.nn.utils.clip_grad_norm_(params, max_norm=1.0)
                 if optimizer is not None:
-                    optimizer.step()
+                    scaler.step(optimizer)
+                    scaler.update()
                     optimizer.zero_grad(set_to_none=True)
                 train_peak = peak_allocated_mb(device_t)
                 act = max(0.0, train_peak - residency)
