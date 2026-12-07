@@ -160,7 +160,9 @@ class ExperimentTracker:
 
     def __enter__(self):
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        uri = (self.out_dir / "mlruns").resolve().as_uri()
+        mlruns_dir = self.out_dir / "mlruns"
+        mlruns_dir.mkdir(parents=True, exist_ok=True)
+        uri = mlruns_dir.resolve().as_uri()
         mlflow.set_tracking_uri(uri)
         mlflow.set_experiment(self.experiment_name)
 
