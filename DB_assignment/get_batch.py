@@ -115,6 +115,42 @@ def iter_random_batches(
         yield batcher.get_batch(store, pool[pick])
 
 
+def iter_balanced_batches(
+    store: dict,
+    batcher: PinnedTokenBatcher,
+    batch_size: int,
+    *,
+    seed: int | None = None,
+    indices: np.ndarray | list[int] | None = None,
+) -> Iterator:
+    """Equal benign (label 0) and pathogenic (label 1) rows, without replacement."""
+    if store.get("labels") is None:
+        raise ValueError("balanced batches need store['labels']")
+    if int(batch_size) % 2:
+        raise ValueError(f"balanced batch_size must be even, got {batch_size}")
+    half = int(batch_size) // 2
+    pool = (
+        np.arange(store["n"], dtype=np.int64)
+        if indices is None
+        else np.asarray(indices, dtype=np.int64)
+    )
+    lab = np.asarray(store["labels"])[pool]
+    benign = pool[lab == 0]
+    pathogenic = pool[lab == 1]
+    if benign.shape[0] < half or pathogenic.shape[0] < half:
+        raise ValueError(
+            f"need >= {half} of each label, got benign={benign.shape[0]} "
+            f"pathogenic={pathogenic.shape[0]}"
+        )
+    rng = np.random.default_rng(seed)
+    while True:
+        b_idx = rng.choice(benign.shape[0], size=half, replace=False)
+        p_idx = rng.choice(pathogenic.shape[0], size=half, replace=False)
+        pick = np.concatenate([benign[b_idx], pathogenic[p_idx]])
+        rng.shuffle(pick)
+        yield batcher.get_batch(store, pick)
+
+
 def iter_sequential_batches(
     store: dict,
     batcher: PinnedTokenBatcher,

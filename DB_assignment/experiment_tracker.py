@@ -191,3 +191,7 @@ class ExperimentTracker:
         clean = {f"resource/{k}": float(v) for k, v in kwargs.items() if v is not None}
         if clean:
             mlflow.log_metrics(clean)
+
+    def log_step(self, step, loss_components, **kwargs):
+        # Same step logger as a nested fold, written onto this parent run.
+        return FoldRun.log_step(self, step, loss_components, **kwargs)
